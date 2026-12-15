@@ -24,6 +24,7 @@ extension OVNManagerError {
         case operationFailed
         case notificationsDropped
         case monitorInterrupted
+        case writeFenced
     }
 
     var errorCase: Case {
@@ -38,6 +39,7 @@ extension OVNManagerError {
         case .operationFailed: .operationFailed
         case .notificationsDropped: .notificationsDropped
         case .monitorInterrupted: .monitorInterrupted
+        case .writeFenced: .writeFenced
         }
     }
 }

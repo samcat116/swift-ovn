@@ -169,6 +169,29 @@ from the reads. Both are documented as interventions rather than CRUD, and
 transaction — see its doc comment for why leaving `Chassis_Private` behind breaks
 `waitForHypervisors` permanently.
 
+### Write Fences
+
+`OVSDBWriteFence` appends guard operations (normally `wait`s with
+`timeout: 0`) to every *write* transaction a task sends to one database while it
+runs inside `fence.run { ... }`. It is how a writer is fenced out at the storage
+boundary: the guard is evaluated in the same atomic transaction as the writes,
+so there is no window between a check and a commit. `OVNManager` builds the
+writer-epoch flavour (`claimWriterEpoch(_:key:)` + `writerEpochFence(_:key:)`,
+an epoch in `NB_Global.external_ids`). Things that are easy to get wrong:
+
+- **Appended, not prepended.** Every manager method reads its results by
+  index, so the guards go after the caller's operations and
+  `JSONRPCClient.transact` strips their results again. A commit failure that
+  ovsdb-server reports as an extra element past the last operation is moved
+  up to where callers look for it.
+- **Task-local on purpose.** The fence covers the work inside `run` (child
+  tasks included) and nothing another task sends on the same connection, so a
+  caller can fence one kind of write and not another.
+- **Writes only.** A transaction without `insert`/`update`/`mutate`/`delete`
+  goes out unchanged, so a fenced-out writer can still read.
+- **Claim outside the fence.** `claimWriterEpoch` writes, so calling it inside
+  an older fence would guard the claim on the epoch it is replacing.
+
 ### Monitor Methods
 `OVSDBConnection` negotiates monitor methods per connection, most to least
 capable: `monitor_cond_since`, `monitor_cond`, `monitor` (see
