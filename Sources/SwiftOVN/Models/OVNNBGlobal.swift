@@ -64,3 +64,17 @@ public struct OVNNBGlobal: Codable, Sendable {
         case hv_cfg, hv_cfg_timestamp, connections, ssl, ipsec, options, external_ids
     }
 }
+
+extension OVNNBGlobal {
+    /// The two `NB_Global` columns a writer-epoch claim reads. Decoding the
+    /// full row would make the claim depend on every other column's shape.
+    struct WriterEpochRow: Codable, Sendable {
+        let uuid: String?
+        let external_ids: [String: String]?
+
+        private enum CodingKeys: String, CodingKey {
+            case uuid = "_uuid"
+            case external_ids
+        }
+    }
+}

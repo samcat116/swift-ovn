@@ -2241,6 +2241,112 @@ public final class OVNManager: OVNManaging {
         logger.info("Set NB_Global ipsec: \(enabled)")
     }
 
+    // MARK: - Writer Epochs
+
+    /// The writer epoch stored under `key` in `NB_Global.external_ids`, or nil
+    /// when there is none (no row, no key, or a value that is not a number).
+    public func writerEpoch(key: String) async throws(OVNManagerError) -> UInt64? {
+        try requireNorthbound("NB_Global")
+        let rows = try await connection.selectAll(
+            from: OVNTable.nbGlobal, in: database, columns: ["_uuid", "external_ids"])
+        guard let row = rows.first else { return nil }
+        return try parseRow(row, as: OVNNBGlobal.WriterEpochRow.self).external_ids?[key].flatMap { UInt64($0) }
+    }
+
+    /// Stores `epoch` under `key` in `NB_Global.external_ids` unless a newer
+    /// one is already there.
+    ///
+    /// The epoch is a fencing token (see `OVNWriterEpochClaim`). The store is a
+    /// compare-and-swap: the transaction waits on the whole `external_ids` map
+    /// it read, so two writers claiming at once cannot both win, and a lost
+    /// race is re-read and decided again. A larger stored epoch is never
+    /// lowered. When the database has no `NB_Global` row yet, the claim
+    /// inserts one, guarded on the table still being empty, so it cannot race
+    /// ovn-northd into a second row.
+    ///
+    /// Claiming is the first step of taking over as writer. The second is
+    /// running every write inside `writerEpochFence(_:key:)`, which makes those
+    /// writes fail once a later writer has claimed a larger epoch.
+    public func claimWriterEpoch(_ epoch: UInt64, key: String) async throws(OVNManagerError) -> OVNWriterEpochClaim {
+        try requireNorthbound("NB_Global")
+        let value = String(epoch)
+        var lastError: OVNManagerError?
+        for _ in 0..<5 {
+            let rows = try await connection.selectAll(
+                from: OVNTable.nbGlobal, in: database, columns: ["_uuid", "external_ids"])
+            guard let row = rows.first else {
+                let operations: [OVSDBOperation] = [
+                    .wait(OVNTable.nbGlobal, where: [], columns: ["_uuid"], rows: [], until: "==", timeout: 0),
+                    .insert(into: OVNTable.nbGlobal, row: ["external_ids": .map([key: value])]),
+                ]
+                do {
+                    _ = try await connection.transact(in: database, operations: operations)
+                    logger.info("Claimed writer epoch \(key)=\(value) in a new NB_Global row")
+                    return .claimed(previous: nil)
+                } catch {
+                    // Another client created the row first; read it and decide again.
+                    lastError = error
+                    continue
+                }
+            }
+            let global = try parseRow(row, as: OVNNBGlobal.WriterEpochRow.self)
+            guard let uuid = global.uuid else {
+                throw OVNManagerError.invalidResponse("NB_Global row has no _uuid")
+            }
+            let externalIDs = global.external_ids ?? [:]
+            let current = externalIDs[key].flatMap { UInt64($0) }
+            if let current {
+                if current == epoch { return .alreadyHeld }
+                if current > epoch { return .superseded(by: current) }
+            }
+            let rowCondition = OVSDBCondition(
+                column: "_uuid", function: "==", value: .array([.string("uuid"), .string(uuid)]))
+            let operations: [OVSDBOperation] = [
+                .wait(
+                    OVNTable.nbGlobal, where: [rowCondition], columns: ["external_ids"],
+                    rows: [["external_ids": .map(externalIDs)]], until: "==", timeout: 0),
+                .mutate(
+                    OVNTable.nbGlobal, where: [rowCondition],
+                    mutations: OVSDBColumnTransactions.upsertMapEntries([key: value], column: "external_ids")),
+            ]
+            do {
+                _ = try await connection.transact(in: database, operations: operations)
+                logger.info("Claimed writer epoch \(key)=\(value) (previous: \(current.map(String.init) ?? "none"))")
+                return .claimed(previous: current)
+            } catch {
+                // The map changed between the read and the swap; read it and
+                // decide again rather than overwrite what we did not see.
+                lastError = error
+            }
+        }
+        throw OVNManagerError.operationFailed(
+            "Could not claim writer epoch \(key)=\(value): NB_Global kept changing"
+                + (lastError.map { " (last error: \($0.localizedDescription))" } ?? ""))
+    }
+
+    /// A fence that rejects every northbound write transaction unless
+    /// `NB_Global.external_ids[key]` still holds exactly `epoch`.
+    ///
+    /// Run a writer's work inside it (`fence.run { ... }`) after
+    /// `claimWriterEpoch(_:key:)` returned `.claimed` or `.alreadyHeld`. Each
+    /// write transaction then carries a `wait` that the server evaluates in the
+    /// same atomic step as the writes, so a writer that was paused while a
+    /// newer one claimed the database cannot commit anything when it resumes:
+    /// its transactions fail with `OVNManagerError.writeFenced`.
+    public func writerEpochFence(_ epoch: UInt64, key: String) -> OVSDBWriteFence {
+        Self.writerEpochFence(epoch, key: key, database: database)
+    }
+
+    static func writerEpochFence(_ epoch: UInt64, key: String, database: String) -> OVSDBWriteFence {
+        let held = OVSDBCondition(
+            column: "external_ids", function: "includes", value: .map([key: String(epoch)]))
+        return OVSDBWriteFence(
+            database: database,
+            operations: [
+                .wait(OVNTable.nbGlobal, where: [held], columns: ["_uuid"], rows: [], until: "!=", timeout: 0)
+            ])
+    }
+
     /// Increments `NB_Global.nb_cfg` and returns the value it reached.
     ///
     /// This is the barrier's starting point: every write this client committed

@@ -42,6 +42,12 @@ public enum OVNManagerError: Error, Sendable {
     /// `JSONRPCClient`'s own streams throw it on any reconnect, because that
     /// layer does not track monitors and so cannot re-create them.
     case monitorInterrupted(String)
+    /// A write transaction was rejected by the guard operations of the
+    /// `OVSDBWriteFence` in force for the calling task, so none of its writes
+    /// were committed. With a writer-epoch fence this means a newer writer has
+    /// claimed the database: the caller has been fenced out and should stop
+    /// writing rather than retry.
+    case writeFenced(String)
 }
 
 extension OVNManagerError {
@@ -97,6 +103,8 @@ extension OVNManagerError: LocalizedError {
             return "Dropped \(count) OVSDB notification(s) because the consumer fell behind; the monitor's view is incomplete and the monitor must be restarted"
         case .monitorInterrupted(let message):
             return message
+        case .writeFenced(let message):
+            return "OVSDB write fenced: \(message)"
         }
     }
 }

@@ -226,25 +226,67 @@ public actor JSONRPCClient {
     ///
     /// Pass `onRequestID` to learn the request's id while it is in flight, so
     /// it can be given to `cancel(requestID:)`.
+    ///
+    /// When the calling task runs inside an `OVSDBWriteFence` for `database`
+    /// and `operations` write, the fence's guard operations are appended to
+    /// the transaction. Their results are removed from the returned array, so
+    /// it reads exactly as it would without the fence, and a failed guard
+    /// throws `OVNManagerError.writeFenced`.
     public func transact(
         database: String,
         operations: [OVSDBOperation],
         onRequestID: (@Sendable (JSONRPCIdentifier) -> Void)? = nil
     ) async throws(OVNManagerError) -> [JSONValue] {
+        let guards = OVSDBWriteFence.current?.guardOperations(for: operations, in: database) ?? []
         var paramsArray: [JSONValue] = [.string(database)]
 
-        for operation in operations {
+        for operation in operations + guards {
             paramsArray.append(try encodeParameter(operation))
         }
 
         let params = JSONRPCParams.array(paramsArray)
 
-        return try await call(
+        let results = try await call(
             method: "transact",
             params: params,
             responseType: [JSONValue].self,
             onRequestID: onRequestID
         )
+        guard !guards.isEmpty else { return results }
+        return try Self.removingFenceResults(results, operationCount: operations.count, guardCount: guards.count)
+    }
+
+    /// Strips the results of `guardCount` fence operations that followed the
+    /// caller's `operationCount` operations, throwing `writeFenced` if one of
+    /// them failed.
+    ///
+    /// A guard that failed means the server committed nothing (RFC 7047
+    /// §4.1.3). Anything after the guards is kept and moved up: ovsdb-server
+    /// reports a failed commit as one extra error element past the last
+    /// operation, and callers look for it there.
+    static func removingFenceResults(
+        _ results: [JSONValue],
+        operationCount: Int,
+        guardCount: Int
+    ) throws(OVNManagerError) -> [JSONValue] {
+        let guardRange = operationCount..<min(operationCount + guardCount, results.count)
+        if !guardRange.isEmpty {
+            for result in results[guardRange] {
+                guard case .object(let object) = result, case .string(let error)? = object["error"] else {
+                    continue
+                }
+                var message = "transaction rejected by write fence: \(error)"
+                if case .string(let details)? = object["details"] {
+                    message += " (\(details))"
+                }
+                throw OVNManagerError.writeFenced(message)
+            }
+        }
+        var kept = Array(results.prefix(operationCount))
+        if results.count > operationCount + guardCount {
+            kept.append(contentsOf: results[(operationCount + guardCount)...])
+        }
+        return kept
     }
 
     /// Asks the server to abandon the request identified by `requestID`
